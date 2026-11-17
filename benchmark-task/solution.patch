@@ -1,0 +1,719 @@
+diff -ruN starter-repo/ledgerkit/__init__.py reference-solution/ledgerkit/__init__.py
+--- a/ledgerkit/__init__.py	2026-11-17 06:40:20.090587234 +0000
++++ b/ledgerkit/__init__.py	2026-11-17 06:42:27.391231272 +0000
+@@ -1,9 +1,28 @@
+ """ledgerkit: import bank-statement CSVs into a local ledger."""
+ 
++from .errors import (
++    ErrorCode,
++    ImportFileError,
++    ImportValidationError,
++    MixedCurrencyError,
++    RowError,
++)
+ from .importer import ImportReport, import_file
+ from .models import Transaction
+-from .reports import balances
++from .reports import balances, balances_by_currency
+ from .store import LedgerStore
+ 
+-__all__ = ["ImportReport", "LedgerStore", "Transaction", "balances", "import_file"]
+-__version__ = "0.3.0"
++__all__ = [
++    "ErrorCode",
++    "ImportFileError",
++    "ImportReport",
++    "ImportValidationError",
++    "LedgerStore",
++    "MixedCurrencyError",
++    "RowError",
++    "Transaction",
++    "balances",
++    "balances_by_currency",
++    "import_file",
++]
++__version__ = "0.4.0"
+diff -ruN starter-repo/ledgerkit/cli.py reference-solution/ledgerkit/cli.py
+--- a/ledgerkit/cli.py	2026-11-17 06:40:20.099656632 +0000
++++ b/ledgerkit/cli.py	2026-11-17 06:42:27.389509688 +0000
+@@ -3,8 +3,9 @@
+ import argparse
+ import sys
+ 
++from .errors import ImportFileError, ImportValidationError, RowError
+ from .importer import import_file
+-from .reports import balances
++from .reports import balances_by_currency
+ from .store import LedgerStore
+ 
+ 
+@@ -15,24 +16,40 @@
+     imp = sub.add_parser("import", help="import a CSV statement")
+     imp.add_argument("file")
+     imp.add_argument("--store", required=True)
++    imp.add_argument("--strict", action="store_true",
++                     help="abort without importing anything if any row is invalid")
+ 
+-    bal = sub.add_parser("balance", help="show balances per account")
++    bal = sub.add_parser("balance", help="show balances per account and currency")
+     bal.add_argument("--store", required=True)
+     return parser
+ 
+ 
++def _print_errors(errors: list[RowError]) -> None:
++    for err in errors:
++        print(f"line {err.line}: {err.code.value}: {err.message}", file=sys.stderr)
++
++
+ def main(argv: list[str] | None = None) -> int:
+     args = build_parser().parse_args(argv)
+     store = LedgerStore(args.store)
+ 
+     if args.command == "import":
+-        report = import_file(args.file, store)
+-        print(f"imported={report.imported} skipped={report.skipped}")
+-        return 0
++        try:
++            report = import_file(args.file, store, strict=args.strict)
++        except ImportValidationError as exc:
++            _print_errors(exc.errors)
++            print(f"error: {exc}", file=sys.stderr)
++            return 1
++        except (ImportFileError, FileNotFoundError, IsADirectoryError) as exc:
++            print(f"error: {exc}", file=sys.stderr)
++            return 1
++        _print_errors(report.errors)
++        print(f"imported={report.imported} duplicates={report.duplicates} rejected={report.rejected}")
++        return 2 if report.rejected else 0
+ 
+     if args.command == "balance":
+-        for account, total in sorted(balances(store).items()):
+-            print(f"{account} {total:.2f}")
++        for (account, currency), total in sorted(balances_by_currency(store).items()):
++            print(f"{account} {currency} {total}")
+         return 0
+ 
+     return 1  # pragma: no cover
+diff -ruN starter-repo/ledgerkit/currencies.py reference-solution/ledgerkit/currencies.py
+--- a/ledgerkit/currencies.py	1970-01-01 00:00:00.000000000 +0000
++++ b/ledgerkit/currencies.py	2026-11-17 06:42:08.592772059 +0000
+@@ -0,0 +1,32 @@
++"""ISO-4217 currencies supported by ledgerkit and their minor units."""
++
++from __future__ import annotations
++
++from decimal import Decimal
++
++MINOR_UNITS: dict[str, int] = {
++    "USD": 2,
++    "EUR": 2,
++    "GBP": 2,
++    "INR": 2,
++    "CAD": 2,
++    "AUD": 2,
++    "CHF": 2,
++    "JPY": 0,
++    "KRW": 0,
++    "KWD": 3,
++    "BHD": 3,
++}
++
++
++def quantum(currency: str) -> Decimal:
++    """Smallest representable step for ``currency`` (e.g. Decimal('0.01'))."""
++    return Decimal(1).scaleb(-MINOR_UNITS[currency])
++
++
++def quantize(amount: Decimal, currency: str) -> Decimal:
++    """Round-free quantization to minor units; normalizes negative zero."""
++    value = amount.quantize(quantum(currency))
++    if value.is_zero():
++        value = abs(value)
++    return value
+diff -ruN starter-repo/ledgerkit/errors.py reference-solution/ledgerkit/errors.py
+--- a/ledgerkit/errors.py	1970-01-01 00:00:00.000000000 +0000
++++ b/ledgerkit/errors.py	2026-11-17 06:42:08.593948331 +0000
+@@ -0,0 +1,38 @@
++from __future__ import annotations
++
++from dataclasses import dataclass
++from enum import Enum
++
++
++class ErrorCode(str, Enum):
++    MALFORMED_ROW = "MALFORMED_ROW"
++    MISSING_FIELD = "MISSING_FIELD"
++    INVALID_DATE = "INVALID_DATE"
++    UNKNOWN_CURRENCY = "UNKNOWN_CURRENCY"
++    INVALID_AMOUNT = "INVALID_AMOUNT"
++    PRECISION_EXCEEDED = "PRECISION_EXCEEDED"
++    DUPLICATE_ID_IN_FILE = "DUPLICATE_ID_IN_FILE"
++
++
++@dataclass(frozen=True)
++class RowError:
++    line: int
++    code: ErrorCode
++    field: str | None
++    message: str
++
++
++class ImportFileError(Exception):
++    """The file as a whole cannot be imported (missing/empty header)."""
++
++
++class ImportValidationError(Exception):
++    """Raised in strict mode when any row is invalid."""
++
++    def __init__(self, errors: list[RowError]) -> None:
++        self.errors = sorted(errors, key=lambda e: e.line)
++        super().__init__(f"{len(self.errors)} invalid row(s); nothing imported")
++
++
++class MixedCurrencyError(ValueError):
++    """An account holds transactions in more than one currency."""
+diff -ruN starter-repo/ledgerkit/importer.py reference-solution/ledgerkit/importer.py
+--- a/ledgerkit/importer.py	2026-11-17 06:40:20.096929028 +0000
++++ b/ledgerkit/importer.py	2026-11-17 06:42:27.382868185 +0000
+@@ -1,27 +1,112 @@
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from collections import Counter, defaultdict
++from dataclasses import dataclass, field
+ from pathlib import Path
+ 
+-from .parser import parse_row, read_rows
++from .errors import ErrorCode, ImportValidationError, RowError
++from .models import Transaction
++from .parser import FieldError, parse_values, read_records, to_row_error
+ from .store import LedgerStore
+ 
++Fingerprint = tuple[object, ...]
++
+ 
+ @dataclass
+ class ImportReport:
+     imported: int = 0
+-    skipped: int = 0
+-
++    duplicates: int = 0
++    errors: list[RowError] = field(default_factory=list)
+ 
+-def import_file(path: str | Path, store: LedgerStore) -> ImportReport:
+-    """Import every parseable row of a CSV file into the store and save it."""
+-    report = ImportReport()
+-    for row in read_rows(path):
+-        txn = parse_row(row)
+-        if txn is None:
+-            report.skipped += 1
++    @property
++    def rejected(self) -> int:
++        return len(self.errors)
++
++    @property
++    def skipped(self) -> int:
++        """Deprecated alias for ``rejected`` (kept for 0.3.x callers)."""
++        return self.rejected
++
++
++def normalize_description(text: str) -> str:
++    return " ".join(text.split()).casefold()
++
++
++def fingerprint(txn: Transaction) -> Fingerprint:
++    return (txn.account, txn.date, txn.amount, txn.currency, normalize_description(txn.description))
++
++
++def import_file(path: str | Path, store: LedgerStore, *, strict: bool = False) -> ImportReport:
++    """Import a CSV statement into ``store``.
++
++    Validation happens entirely before the store is touched, so strict-mode
++    aborts and file-level errors leave it unchanged. If saving fails the
++    in-memory store is rolled back and the exception re-raised.
++    """
++    errors: list[RowError] = []
++    seen_ids: set[tuple[str, str]] = set()
++    with_id: list[Transaction] = []
++    # fingerprint -> transactions (in file order) for rows without an id
++    without_id: dict[Fingerprint, list[Transaction]] = defaultdict(list)
++    order: list[Transaction] = []  # valid rows in file order
++
++    for rec in read_records(path):
++        if rec.values is None:
++            errors.append(
++                RowError(rec.line, ErrorCode.MALFORMED_ROW, None,
++                         f"row has {rec.width} field(s), header has a different count")
++            )
++            continue
++        try:
++            txn = parse_values(rec.values)
++        except FieldError as exc:
++            errors.append(to_row_error(rec.line, exc))
+             continue
+-        store.add(txn)
+-        report.imported += 1
+-    store.save()
++        if txn.external_id is not None:
++            key = (txn.account, txn.external_id)
++            if key in seen_ids:
++                errors.append(
++                    RowError(rec.line, ErrorCode.DUPLICATE_ID_IN_FILE, "id",
++                             f"id {txn.external_id!r} already appeared earlier in this file")
++                )
++                continue
++            seen_ids.add(key)
++            with_id.append(txn)
++        else:
++            without_id[fingerprint(txn)].append(txn)
++        order.append(txn)
++
++    errors.sort(key=lambda e: e.line)
++    if strict and errors:
++        raise ImportValidationError(errors)
++
++    existing = store.all()
++    stored_ids = {(t.account, t.external_id) for t in existing if t.external_id is not None}
++    stored_prints = Counter(fingerprint(t) for t in existing if t.external_id is None)
++
++    report = ImportReport(errors=errors)
++    to_add: set[int] = set()  # id() of transactions selected for insertion
++
++    for txn in with_id:
++        if (txn.account, txn.external_id) in stored_ids:
++            report.duplicates += 1
++        else:
++            to_add.add(id(txn))
++
++    for fp, txns in without_id.items():
++        n, m = len(txns), stored_prints.get(fp, 0)
++        report.duplicates += min(n, m)
++        # add the *last* n - m occurrences in file order
++        for txn in txns[m:] if m < n else []:
++            to_add.add(id(txn))
++
++    new = [txn for txn in order if id(txn) in to_add]
++    report.imported = len(new)
++
++    store.extend(new)
++    try:
++        store.save()
++    except BaseException:
++        store.replace_all(existing)
++        raise
+     return report
+diff -ruN starter-repo/ledgerkit/models.py reference-solution/ledgerkit/models.py
+--- a/ledgerkit/models.py	2026-11-17 06:40:20.093153454 +0000
++++ b/ledgerkit/models.py	2026-11-17 06:42:46.940126407 +0000
+@@ -2,15 +2,31 @@
+ 
+ from dataclasses import dataclass
+ from datetime import date
++from decimal import Decimal
+ 
+ 
+ @dataclass(frozen=True)
+ class Transaction:
+-    """A single ledger entry. Negative amounts are money leaving the account."""
++    """A single ledger entry. Negative amounts are money leaving the account.
++
++    ``amount`` is always a ``Decimal``. For backwards compatibility, ``int``,
++    ``float`` and ``str`` values are coerced on construction; floats go via
++    ``str()`` so ``0.1`` becomes ``Decimal('0.1')``, not its binary expansion.
++    """
+ 
+     account: str
+     date: date
+-    amount: float
++    amount: Decimal
+     currency: str
+     description: str
+     external_id: str | None = None
++
++    def __post_init__(self) -> None:
++        value = self.amount
++        if isinstance(value, bool) or not isinstance(value, (Decimal, int, float, str)):
++            raise TypeError(f"amount must be Decimal, int, float or str, not {type(value).__name__}")
++        if not isinstance(value, Decimal):
++            value = Decimal(str(value))
++        if not value.is_finite():
++            raise ValueError("amount must be finite")
++        object.__setattr__(self, "amount", value)
+diff -ruN starter-repo/ledgerkit/parser.py reference-solution/ledgerkit/parser.py
+--- a/ledgerkit/parser.py	2026-11-17 06:40:20.094346628 +0000
++++ b/ledgerkit/parser.py	2026-11-17 06:42:08.598524414 +0000
+@@ -1,33 +1,170 @@
+ from __future__ import annotations
+ 
+ import csv
+-from datetime import datetime
++import re
++from dataclasses import dataclass
++from datetime import date
++from decimal import Decimal
+ from pathlib import Path
+ from typing import Iterator
+ 
++from .currencies import MINOR_UNITS, quantize
++from .errors import ErrorCode, ImportFileError, RowError
+ from .models import Transaction
+ 
+ REQUIRED_COLUMNS = ("account", "date", "amount", "currency", "description")
++_NON_EMPTY = ("account", "date", "amount", "currency")
++
++_NUMBER = r"(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<frac>\d+))?"
++_SIGNED_RE = re.compile(rf"^(?P<sign>[+-])?{_NUMBER}$")
++_PAREN_RE = re.compile(rf"^\({_NUMBER}\)$")
++_DATE_RE = re.compile(r"^(\d{4})([-/])(\d{2})\2(\d{2})$")
++
++
++class FieldError(ValueError):
++    def __init__(self, code: ErrorCode, field: str | None, message: str) -> None:
++        super().__init__(message)
++        self.code = code
++        self.field = field
++        self.message = message
++
++
++@dataclass(frozen=True)
++class RawRecord:
++    line: int
++    values: dict[str, str] | None  # None => malformed (column count mismatch)
++    width: int
++
++
++# --------------------------------------------------------------------------- #
++# field parsers
++# --------------------------------------------------------------------------- #
++def parse_date(text: str) -> date:
++    m = _DATE_RE.match(text.strip())
++    if not m:
++        raise FieldError(ErrorCode.INVALID_DATE, "date", f"invalid date {text!r}")
++    try:
++        return date(int(m.group(1)), int(m.group(3)), int(m.group(4)))
++    except ValueError:
++        raise FieldError(ErrorCode.INVALID_DATE, "date", f"impossible date {text!r}") from None
++
++
++def parse_currency(text: str) -> str:
++    code = text.strip().upper()
++    if code not in MINOR_UNITS:
++        raise FieldError(ErrorCode.UNKNOWN_CURRENCY, "currency", f"unknown currency {text!r}")
++    return code
++
++
++def parse_amount(text: str, currency: str) -> Decimal:
++    raw = text.strip()
++    negative = False
++    m = _PAREN_RE.match(raw)
++    if m:
++        negative = True
++    else:
++        m = _SIGNED_RE.match(raw)
++        if not m:
++            raise FieldError(ErrorCode.INVALID_AMOUNT, "amount", f"invalid amount {text!r}")
++        negative = m.group("sign") == "-"
++    frac = m.group("frac") or ""
++    if len(frac) > MINOR_UNITS[currency]:
++        raise FieldError(
++            ErrorCode.PRECISION_EXCEEDED,
++            "amount",
++            f"{text.strip()!r} has more than {MINOR_UNITS[currency]} decimal place(s) for {currency}",
++        )
++    value = Decimal(m.group("int").replace(",", "") + ("." + frac if frac else ""))
++    if negative:
++        value = -value
++    return quantize(value, currency)
++
++
++def parse_values(values: dict[str, str]) -> Transaction:
++    """Validate one record's values, raising FieldError on the first problem."""
++    for name in _NON_EMPTY:
++        if not values.get(name, "").strip():
++            raise FieldError(ErrorCode.MISSING_FIELD, name, f"{name} is required")
++    when = parse_date(values["date"])
++    currency = parse_currency(values["currency"])
++    amount = parse_amount(values["amount"], currency)
++    ext = values.get("id", "").strip() or None
++    return Transaction(
++        account=values["account"].strip(),
++        date=when,
++        amount=amount,
++        currency=currency,
++        description=values.get("description", "").strip(),
++        external_id=ext,
++    )
+ 
+ 
++# --------------------------------------------------------------------------- #
++# file reading
++# --------------------------------------------------------------------------- #
++def read_records(path: str | Path) -> Iterator[RawRecord]:
++    """Yield records with the physical line number on which each one starts.
++
++    Raises ImportFileError if the header is absent or lacks required columns.
++    """
++    with open(path, newline="", encoding="utf-8-sig") as fh:
++        reader = csv.reader(fh)
++        try:
++            header = next(reader)
++        except StopIteration:
++            raise ImportFileError("file is empty") from None
++        names = [h.strip().lower() for h in header]
++        missing = [c for c in REQUIRED_COLUMNS if c not in names]
++        if missing:
++            raise ImportFileError(f"header is missing required column(s): {', '.join(missing)}")
++        index: dict[str, int] = {}
++        for i, name in enumerate(names):
++            index.setdefault(name, i)
++
++        prev_line = reader.line_num
++        for row in reader:
++            start = prev_line + 1
++            prev_line = reader.line_num
++            if not row:  # blank line
++                continue
++            if len(row) != len(header):
++                yield RawRecord(start, None, len(row))
++                continue
++            yield RawRecord(start, {name: row[i] for name, i in index.items()}, len(row))
++
++
++# --------------------------------------------------------------------------- #
++# backwards-compatible helpers (kept from 0.3.0)
++# --------------------------------------------------------------------------- #
+ def read_rows(path: str | Path) -> Iterator[dict[str, str]]:
+-    """Yield each data row of the CSV file as a dict keyed by header name."""
+-    with open(path, newline="", encoding="utf-8") as fh:
+-        yield from csv.DictReader(fh)
++    """Yield each well-formed data row as a dict keyed by (normalized) header."""
++    for rec in read_records(path):
++        if rec.values is not None:
++            yield rec.values
+ 
+ 
+ def parse_row(row: dict[str, str]) -> Transaction | None:
+-    """Convert one CSV row into a Transaction, or None if it cannot be parsed."""
++    """Convert one row dict into a Transaction, or None if it is invalid."""
+     try:
+-        when = datetime.strptime(row["date"].strip(), "%Y-%m-%d").date()
+-        amount = float(row["amount"])
+-    except (KeyError, ValueError, AttributeError):
++        return parse_values({k.strip().lower(): v for k, v in row.items() if k is not None})
++    except (FieldError, AttributeError):
+         return None
+-    return Transaction(
+-        account=row["account"].strip(),
+-        date=when,
+-        amount=amount,
+-        currency=row["currency"].strip().upper(),
+-        description=row["description"].strip(),
+-        external_id=(row.get("id") or None),
+-    )
++
++
++def to_row_error(line: int, exc: FieldError) -> RowError:
++    return RowError(line=line, code=exc.code, field=exc.field, message=exc.message)
++
++
++__all__ = [
++    "REQUIRED_COLUMNS",
++    "FieldError",
++    "RawRecord",
++    "parse_amount",
++    "parse_currency",
++    "parse_date",
++    "parse_row",
++    "parse_values",
++    "read_records",
++    "read_rows",
++    "to_row_error",
++]
+diff -ruN starter-repo/ledgerkit/reports.py reference-solution/ledgerkit/reports.py
+--- a/ledgerkit/reports.py	2026-11-17 06:40:20.098213467 +0000
++++ b/ledgerkit/reports.py	2026-11-17 06:42:27.388064089 +0000
+@@ -1,13 +1,34 @@
+ from __future__ import annotations
+ 
+ from collections import defaultdict
++from decimal import Decimal
+ 
++from .currencies import MINOR_UNITS, quantize
++from .errors import MixedCurrencyError
+ from .store import LedgerStore
+ 
+ 
+-def balances(store: LedgerStore) -> dict[str, float]:
+-    """Sum of amounts per account."""
+-    totals: dict[str, float] = defaultdict(float)
++def balances_by_currency(store: LedgerStore) -> dict[tuple[str, str], Decimal]:
++    """Exact sum of amounts per (account, currency)."""
++    totals: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+     for txn in store.all():
+-        totals[txn.account] += txn.amount
+-    return dict(totals)
++        totals[(txn.account, txn.currency)] += txn.amount
++    return {
++        key: quantize(total, key[1]) if key[1] in MINOR_UNITS else total
++        for key, total in totals.items()
++    }
++
++
++def balances(store: LedgerStore) -> dict[str, Decimal]:
++    """Sum of amounts per account. Raises MixedCurrencyError if an account mixes currencies."""
++    result: dict[str, Decimal] = {}
++    currency_of: dict[str, str] = {}
++    for (account, currency), total in balances_by_currency(store).items():
++        if account in currency_of:
++            raise MixedCurrencyError(
++                f"account {account!r} holds {currency_of[account]} and {currency}; "
++                "use balances_by_currency()"
++            )
++        currency_of[account] = currency
++        result[account] = total
++    return result
+diff -ruN starter-repo/ledgerkit/store.py reference-solution/ledgerkit/store.py
+--- a/ledgerkit/store.py	2026-11-17 06:40:20.095539526 +0000
++++ b/ledgerkit/store.py	2026-11-17 06:42:08.600722970 +0000
+@@ -1,11 +1,18 @@
+ from __future__ import annotations
+ 
+ import json
++import os
++import tempfile
+ from datetime import date
++from decimal import Decimal
+ from pathlib import Path
++from typing import Any
+ 
++from .currencies import MINOR_UNITS, quantize
+ from .models import Transaction
+ 
++FORMAT_VERSION = 2
++
+ 
+ class LedgerStore:
+     """Holds transactions in memory and persists them to a JSON file."""
+@@ -16,43 +23,87 @@
+         if self.path is not None and self.path.exists():
+             self._load()
+ 
++    # -- mutation ---------------------------------------------------------- #
+     def add(self, txn: Transaction) -> None:
+         self._transactions.append(txn)
+ 
++    def extend(self, txns: list[Transaction]) -> None:
++        self._transactions.extend(txns)
++
++    def replace_all(self, txns: list[Transaction]) -> None:
++        """Replace the in-memory contents (used for rollback)."""
++        self._transactions = list(txns)
++
++    # -- access ------------------------------------------------------------ #
+     def all(self) -> list[Transaction]:
+         return list(self._transactions)
+ 
+     def __len__(self) -> int:
+         return len(self._transactions)
+ 
++    # -- persistence ------------------------------------------------------- #
+     def save(self) -> None:
+         if self.path is None:
+             return
+-        data = [
+-            {
+-                "account": t.account,
+-                "date": t.date.isoformat(),
+-                "amount": t.amount,
+-                "currency": t.currency,
+-                "description": t.description,
+-                "external_id": t.external_id,
+-            }
+-            for t in self._transactions
+-        ]
+-        with open(self.path, "w", encoding="utf-8") as fh:
+-            json.dump(data, fh, indent=2)
++        payload = {
++            "version": FORMAT_VERSION,
++            "transactions": [_encode(t) for t in self._transactions],
++        }
++        text = json.dumps(payload, indent=2)
++        directory = self.path.parent if str(self.path.parent) else Path(".")
++        fd, tmp_name = tempfile.mkstemp(
++            dir=directory, prefix=f".{self.path.name}.", suffix=".tmp"
++        )
++        try:
++            with os.fdopen(fd, "w", encoding="utf-8") as fh:
++                fh.write(text)
++                fh.flush()
++                os.fsync(fh.fileno())
++            os.replace(tmp_name, self.path)
++        except BaseException:
++            try:
++                os.unlink(tmp_name)
++            except FileNotFoundError:
++                pass
++            raise
+ 
+     def _load(self) -> None:
+         with open(self.path, encoding="utf-8") as fh:
+             data = json.load(fh)
+-        for item in data:
+-            self._transactions.append(
+-                Transaction(
+-                    account=item["account"],
+-                    date=date.fromisoformat(item["date"]),
+-                    amount=item["amount"],
+-                    currency=item["currency"],
+-                    description=item["description"],
+-                    external_id=item.get("external_id"),
+-                )
+-            )
++        if isinstance(data, list):  # legacy (version 1): bare list, float amounts
++            items, legacy = data, True
++        elif isinstance(data, dict):
++            version = data.get("version")
++            if not isinstance(version, int) or version > FORMAT_VERSION or version < 2:
++                raise ValueError(f"unsupported ledger format version: {version!r}")
++            items, legacy = data.get("transactions", []), False
++        else:
++            raise ValueError("unrecognized ledger file format")
++        self._transactions = [_decode(item, legacy) for item in items]
++
++
++def _encode(t: Transaction) -> dict[str, Any]:
++    return {
++        "account": t.account,
++        "date": t.date.isoformat(),
++        "amount": str(t.amount),
++        "currency": t.currency,
++        "description": t.description,
++        "external_id": t.external_id,
++    }
++
++
++def _decode(item: dict[str, Any], legacy: bool) -> Transaction:
++    currency = item["currency"]
++    raw = item["amount"]
++    amount = Decimal(str(raw)) if legacy or not isinstance(raw, str) else Decimal(raw)
++    if currency in MINOR_UNITS:
++        amount = quantize(amount, currency)
++    return Transaction(
++        account=item["account"],
++        date=date.fromisoformat(item["date"]),
++        amount=amount,
++        currency=currency,
++        description=item["description"],
++        external_id=item.get("external_id"),
++    )
+diff -ruN starter-repo/pyproject.toml reference-solution/pyproject.toml
+--- a/pyproject.toml	2026-11-17 06:46:21.840771961 +0000
++++ b/pyproject.toml	2026-11-17 06:46:21.869506135 +0000
+@@ -1,6 +1,6 @@
+ [project]
+ name = "ledgerkit"
+-version = "0.3.0"
++version = "0.4.0"
+ description = "Import bank-statement CSV exports into a local ledger and report balances."
+ requires-python = ">=3.11"
+ dependencies = []

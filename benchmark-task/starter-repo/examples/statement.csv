@@ -1,0 +1,6 @@
+account,date,amount,currency,description,id
+checking,2024-03-01,2500.00,USD,Salary March,TX-1001
+checking,2024-03-02,-45.20,USD,Grocery Store,TX-1002
+checking,2024-03-02,-4.50,USD,Coffee,
+checking,2024-03-02,-4.50,USD,Coffee,
+savings,2024-03-03,500.00,USD,Transfer in,TX-1003
